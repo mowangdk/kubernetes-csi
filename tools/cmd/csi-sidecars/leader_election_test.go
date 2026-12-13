@@ -19,8 +19,13 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	csileaderelection "github.com/kubernetes-csi/csi-lib-utils/leaderelection"
+	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
+	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 )
 
 func awaitElectionEvent(t *testing.T, event string, ch <-chan struct{}) {
@@ -87,5 +92,47 @@ func TestControllerWithoutLeaderElectionStopsOnSignal(t *testing.T) {
 	awaitElectionEvent(t, "controller startup", running)
 	close(shutdown)
 	awaitElectionEvent(t, "controller exit", done)
+	controllersInElection.wait()
+}
+
+func TestStandbyHealthWaitsForEverySelectedController(t *testing.T) {
+	previous := standardflags.Configuration.HttpEndpoint
+	standardflags.Configuration.HttpEndpoint = ":8080"
+	t.Cleanup(func() { standardflags.Configuration.HttpEndpoint = previous })
+
+	gate := &electionGate{initialized: make(chan *http.ServeMux), leading: make(chan struct{})}
+	done := make(chan error)
+	health := clientleaderelection.NewLeaderHealthzAdaptor(csileaderelection.DefaultHealthCheckTimeout)
+	ready := make(chan struct{})
+	go func() {
+		if initialized, _ := gate.waitForInitialization(2, done, health); initialized {
+			close(ready)
+		}
+	}()
+	first, second := http.NewServeMux(), http.NewServeMux()
+	endpoint := aioHTTPEndpoint{muxes: []*http.ServeMux{first, second}}
+	probe := func() int {
+		w := httptest.NewRecorder()
+		endpoint.ServeHTTP(w, httptest.NewRequest("GET", csileaderelection.HealthCheckerAddress, nil))
+		return w.Code
+	}
+	gate.initialized <- first
+	if code := probe(); code == http.StatusOK {
+		t.Fatal("standby passed readiness with a controller still initializing")
+	}
+	worker := make(chan struct{})
+	go runAIOController(context.WithValue(context.Background(), electionGateKey{}, gate),
+		func(context.Context) { close(worker) }, second, true)
+	awaitElectionEvent(t, "initialized standby", ready)
+	if code := probe(); code != http.StatusOK {
+		t.Fatalf("initialized standby returned HTTP %d", code)
+	}
+	select {
+	case <-worker:
+		t.Fatal("standby started a worker before leadership")
+	default:
+	}
+	close(gate.leading)
+	awaitElectionEvent(t, "elected worker", worker)
 	controllersInElection.wait()
 }

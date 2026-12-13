@@ -89,18 +89,19 @@ In the Prow test cluster, the deployment first starts the four standalone
 sidecars from the original hostpath fixture and waits for them to hold their
 Leases. It then scales the StatefulSet to zero, waits for the old Pod to be
 deleted, and deploys AIO. Before CSI sanity and storage E2E begin, the script
-checks that migration is finalized and that each original Lease was taken over
-once and released.
+checks that the AIO leader took over each original Lease and still holds it.
 
 ### Migrating from individual controller sidecars
 
-For the Alpha AIO migration, stop **all** old attacher, provisioner, resizer,
-and snapshotter replicas for this driver before starting AIO, and prevent an
-operator or GitOps controller from recreating them. Do not use an overlapping
-rolling update. Start AIO with `--leader-election`; this uses one Lease named
-`csi-sidecars-<driver>` in the leader-election namespace, with the driver name
-sanitized as in the individual sidecars. Without that flag, the single-replica
-mode has no Lease migration guard.
+To roll a Deployment from individual sidecars to AIO, enable `--leader-election`
+and point the AIO readiness probe at `/healthz/leader-election` on the configured
+`--http-endpoint`. After all selected controllers finish their ordinary
+initialization, a standby passes the probe while it waits for leadership. This
+allows a Deployment with `maxUnavailable: 0` and positive `maxSurge` to retire
+the old holders ([issue #10](https://github.com/kubernetes-csi/kubernetes-csi/issues/10)).
+
+The unified Lease is named `csi-sidecars-<driver>` in the leader-election
+namespace, with the driver name sanitized as in the individual sidecars.
 
 All AIO replicas for the same driver and leader-election namespace share that
 Lease and must use the same `--controllers` set. Only the elected replica runs
@@ -109,16 +110,10 @@ driver, give each group a different `--leader-election-namespace` and grant its
 ServiceAccount Lease access there. If the legacy Leases live in another
 namespace, set `--legacy-lease-overrides` as described below.
 
-On its first election, the AIO leader temporarily acquires the selected old
-controllers' Leases through normal leader election, writes
-`aio.csi.k8s.io/migration-status: completed` on the AIO Lease, releases the old
-Leases, and then starts the controllers. A temporary
-`aio.csi.k8s.io/migration-release-pending` annotation makes a later leader
-repeat the check if release verification or finalization fails. It exits and
-retries on the next container restart if an old holder is still active or a
-Lease operation fails.
-Never delete an active Lease to force migration. The completion annotation is a
-record of the first check, not protection against old sidecars restarting.
+The elected replica also acquires each selected standalone Lease before
+starting any workers. It renews all of them while processing so that a
+surviving standalone standby cannot resume the same work. Each new AIO leader
+does this even if an earlier version annotated the migration as completed.
 
 The default old Lease names are `external-attacher-leader-<driver>`, `<driver>`,
 `external-resizer-<driver>`, and `external-snapshotter-leader-<driver>` for
@@ -129,11 +124,10 @@ deployment; for differences, pass overrides such as
 `--legacy-lease-overrides=attacher=storage/old-attacher,resizer=storage/old-resizer`.
 Grant the AIO ServiceAccount Lease access in every overridden namespace.
 
-To roll back, stop every AIO replica and confirm its process has terminated,
-remove both migration annotations from the AIO Lease, then restore the old
-sidecars. Keep AIO stopped while the old sidecars run. Clear the annotation
-again before migrating a different set of controllers. Existing PVs, PVCs,
-VolumeAttachments, and snapshots do not need to be deleted.
+To roll back to standalone sidecars, use the same Lease names and namespaces.
+The standalone contenders can take over as the AIO leader stops renewing.
+Older AIO versions that released standalone Leases while processing require
+all standalone replicas to be stopped before starting that version.
 
 ### Running the tests locally
 

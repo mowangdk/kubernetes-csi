@@ -62,9 +62,28 @@ func (l *controllerLifecycle) wait() {
 	l.running.Wait()
 }
 
+// Each selected controller reaches this gate after its ordinary initialization.
+type electionGate struct {
+	initialized chan *http.ServeMux
+	leading     chan struct{}
+}
+
+type electionGateKey struct{}
+
 // runAIOController registers a controller for coordinated process shutdown.
-// With leader election enabled, AIO calls this only after the shared Lease is held.
 func runAIOController(ctx context.Context, run func(context.Context), mux *http.ServeMux, releaseOnExit bool) {
+	if gate, ok := ctx.Value(electionGateKey{}).(*electionGate); ok {
+		select {
+		case gate.initialized <- mux:
+		case <-processShutdown:
+			return
+		}
+		select {
+		case <-gate.leading:
+		case <-processShutdown:
+			return
+		}
+	}
 	if !controllersInElection.begin(processShutdown) {
 		return
 	}
@@ -82,16 +101,29 @@ func runAIOController(ctx context.Context, run func(context.Context), mux *http.
 			}
 		}()
 	}
-	if healthCheck, ok := ctx.Value(consolidatedLeaseContextKey{}).(*clientleaderelection.HealthzAdaptor); ok && standardflags.Configuration.HttpEndpoint != "" {
+	run(ctx)
+}
+
+// Publish the existing probe only after every selected controller has initialized.
+func (g *electionGate) waitForInitialization(count int, done <-chan error, healthCheck *clientleaderelection.HealthzAdaptor) (bool, error) {
+	var mux *http.ServeMux
+	for range count {
+		select {
+		case mux = <-g.initialized:
+		case err := <-done:
+			return false, err
+		}
+	}
+	if standardflags.Configuration.HttpEndpoint != "" {
 		mux.HandleFunc(csileaderelection.HealthCheckerAddress, func(w http.ResponseWriter, r *http.Request) {
 			if err := healthCheck.Check(r); err != nil {
-				http.Error(w, fmt.Sprintf("internal server error: %v", err), http.StatusInternalServerError)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			fmt.Fprint(w, "ok")
 		})
 	}
-	run(ctx)
+	return true, nil
 }
 
 func sanitizeLeaderElectionName(name string) string {
