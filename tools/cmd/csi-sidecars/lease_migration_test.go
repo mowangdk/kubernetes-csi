@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
+	"github.com/kubernetes-csi/csi-sidecars/cmd/csi-sidecars/config"
 	"github.com/kubernetes-csi/csi-sidecars/pkg/attacher/pkg/features"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,7 +48,8 @@ func TestLegacyLeaseRefs(t *testing.T) {
 		{namespace: "csi", name: "external-resizer-example-csi-io"},
 		{namespace: "csi", name: "external-snapshotter-leader-example-csi-io"},
 	}
-	got, err := legacyLeaseRefs("example.csi.io", "csi", enabled, "")
+	cfg := &config.AIOConfiguration{LegacyLeaseElection: true}
+	got, err := legacyLeaseRefs("example.csi.io", "csi", enabled, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +57,8 @@ func TestLegacyLeaseRefs(t *testing.T) {
 		t.Fatalf("default legacy Leases = %#v, want %#v", got, want)
 	}
 
-	got, err = legacyLeaseRefs("example.csi.io", "csi", enabled, "attacher=old-namespace/custom-attacher,resizer=another-namespace/custom-resizer")
+	cfg.LegacyLeaseOverrides = "attacher=old-namespace/custom-attacher,resizer=another-namespace/custom-resizer"
+	got, err = legacyLeaseRefs("example.csi.io", "csi", enabled, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,9 +74,22 @@ func TestLegacyLeaseRefs(t *testing.T) {
 		"other=old-namespace/custom",
 		"attacher=old-namespace/shared,resizer=old-namespace/shared",
 	} {
-		if _, err := legacyLeaseRefs("example.csi.io", "csi", enabled, overrides); err == nil {
+		cfg.LegacyLeaseOverrides = overrides
+		if _, err := legacyLeaseRefs("example.csi.io", "csi", enabled, cfg); err == nil {
 			t.Errorf("accepted invalid legacy Lease overrides %q", overrides)
 		}
+	}
+}
+
+func TestLegacyLeaseElectionDisabled(t *testing.T) {
+	cfg := &config.AIOConfiguration{
+		LegacyLeaseElection:  false,
+		LegacyLeaseOverrides: "attacher=other-namespace/custom-attacher",
+	}
+	enabled := map[string]bool{"attacher": true, "provisioner": true}
+	refs, err := legacyLeaseRefs("example.csi.io", "csi", enabled, cfg)
+	if err != nil || len(refs) != 0 {
+		t.Fatalf("disabled legacy election returned Leases %v, error %v", refs, err)
 	}
 }
 

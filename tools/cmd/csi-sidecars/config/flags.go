@@ -52,6 +52,7 @@ type AIOConfiguration struct {
 	ModifyTimeout time.Duration
 
 	Controllers          string
+	LegacyLeaseElection  bool
 	LegacyLeaseOverrides string
 
 	AttacherConfiguration    attacherconfiguration.AttacherConfiguration
@@ -71,7 +72,8 @@ func RegisterAIOFlags(flags *flag.FlagSet) {
 	flags.DurationVar(&Configuration.RetryIntervalStart, "retry-interval-start", time.Second, "Initial retry interval of failed create volume or deletion. It doubles with each failure, up to retry-interval-max.")
 	flags.DurationVar(&Configuration.RetryIntervalMax, "retry-interval-max", 5*time.Minute, "Maximum retry interval of failed create volume or deletion.")
 	flags.StringVar(&Configuration.Controllers, "controllers", "", "A comma-separated list of controllers to enable. The possible values are: [resizer,attacher,provisioner,snapshotter]")
-	flags.StringVar(&Configuration.LegacyLeaseOverrides, "legacy-lease-overrides", "", "Legacy leader-election Lease overrides for migration, as controller=namespace/name pairs separated by commas.")
+	flags.BoolVar(&Configuration.LegacyLeaseElection, "legacy-lease-election", true, "With --leader-election, also acquire and renew the individual sidecar Leases. Disable only when individual sidecars cannot run concurrently with AIO.")
+	flags.StringVar(&Configuration.LegacyLeaseOverrides, "legacy-lease-overrides", "", "Legacy leader-election Lease overrides for migration, as controller=namespace/name pairs separated by commas. Ignored when --legacy-lease-election=false.")
 	flags.DurationVar(&Configuration.ResizeTimeout, "resizer-resize-timeout", 10*time.Second, "Timeout for ControllerExpandVolume calls issued by the resizer controller.")
 	flags.DurationVar(&Configuration.ModifyTimeout, "resizer-modify-timeout", 10*time.Second, "Timeout for ControllerModifyVolume calls issued by the resizer controller.")
 }

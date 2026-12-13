@@ -76,7 +76,7 @@ func (l electionLeaseLock) Update(ctx context.Context, record resourcelock.Leade
 }
 
 // All replicas initialize their controllers. Only the elected replica opens the
-// worker gate, after acquiring the same Leases used by standalone sidecars.
+// worker gate, after acquiring all required Leases.
 func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enabled map[string]bool, run func(context.Context) error) error {
 	opts := standardflags.Configuration
 	client, err := kubernetes.NewForConfig(kubeConfig)
@@ -117,7 +117,7 @@ func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enab
 		namespace = defaultLeaderElectionNamespace()
 	}
 	consolidated := leaseRef{namespace: namespace, name: sanitizeLeaderElectionName("csi-sidecars-" + driverName)}
-	legacy, err := legacyLeaseRefs(driverName, namespace, enabled, config.Configuration.LegacyLeaseOverrides)
+	legacy, err := legacyLeaseRefs(driverName, namespace, enabled, &config.Configuration)
 	if err != nil {
 		return err
 	}
@@ -285,9 +285,12 @@ func newLeaseLock(client kubernetes.Interface, ref leaseRef, identity string, la
 	return lock, nil
 }
 
-func legacyLeaseRefs(driverName, namespace string, enabled map[string]bool, overrides string) ([]leaseRef, error) {
+func legacyLeaseRefs(driverName, namespace string, enabled map[string]bool, cfg *config.AIOConfiguration) ([]leaseRef, error) {
+	if !cfg.LegacyLeaseElection {
+		return nil, nil
+	}
 	configured := map[string]leaseRef{}
-	if overrides != "" {
+	if overrides := cfg.LegacyLeaseOverrides; overrides != "" {
 		for _, entry := range strings.Split(overrides, ",") {
 			controller, location, ok := strings.Cut(entry, "=")
 			ns, name, hasSlash := strings.Cut(location, "/")

@@ -110,10 +110,11 @@ driver, give each group a different `--leader-election-namespace` and grant its
 ServiceAccount Lease access there. If the legacy Leases live in another
 namespace, set `--legacy-lease-overrides` as described below.
 
-The elected replica also acquires each selected standalone Lease before
-starting any workers. It renews all of them while processing so that a
-surviving standalone standby cannot resume the same work. Each new AIO leader
-does this even if an earlier version annotated the migration as completed.
+By default (`--legacy-lease-election=true`), the AIO leader acquires each
+selected standalone Lease before starting any workers. It keeps renewing
+these Leases to prevent a surviving standalone standby from resuming the
+same work. Each new AIO leader does this even if an earlier version
+annotated the migration as completed.
 
 The default old Lease names are `external-attacher-leader-<driver>`, `<driver>`,
 `external-resizer-<driver>`, and `external-snapshotter-leader-<driver>` for
@@ -124,7 +125,17 @@ deployment; for differences, pass overrides such as
 `--legacy-lease-overrides=attacher=storage/old-attacher,resizer=storage/old-resizer`.
 Grant the AIO ServiceAccount Lease access in every overridden namespace.
 
-To roll back to standalone sidecars, use the same Lease names and namespaces.
+For an AIO-only installation, set `--legacy-lease-election=false` with
+`--leader-election` to use only the unified Lease. After a migration, make
+this change in a separate rollout once all standalone replicas have stopped
+and cannot be recreated. AIO skips standalone Lease reads, acquisition, and
+renewal and ignores `--legacy-lease-overrides`. Existing Lease objects can
+remain after their last holder stops renewing.
+
+Before rolling back to standalone sidecars, restore `--legacy-lease-election=true`
+on every AIO replica and wait for that rollout to finish. Verify that the AIO
+leader holds and renews all selected standalone Leases before starting any
+standalone replicas. Use the same Lease names and namespaces in both modes.
 The standalone contenders can take over as the AIO leader stops renewing.
 Older AIO versions that released standalone Leases while processing require
 all standalone replicas to be stopped before starting that version.
