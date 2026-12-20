@@ -351,7 +351,7 @@ func main() {
 	}
 
 	if standardflags.Configuration.LeaderElection {
-		err = runWithConsolidatedLease(context.Background(), kubeClientConfig, controllersToEnable, requestShutdown, runControllers)
+		err = runWithConsolidatedLease(context.Background(), kubeClientConfig, controllersToEnable, runControllers)
 	} else {
 		err = runControllers(context.Background())
 	}

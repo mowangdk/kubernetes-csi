@@ -21,17 +21,23 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
+	"github.com/kubernetes-csi/csi-sidecars/cmd/csi-sidecars/config"
+	"github.com/kubernetes-csi/csi-sidecars/pkg/attacher/pkg/features"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 )
 
 func TestLegacyLeaseRefs(t *testing.T) {
@@ -42,7 +48,8 @@ func TestLegacyLeaseRefs(t *testing.T) {
 		{namespace: "csi", name: "external-resizer-example-csi-io"},
 		{namespace: "csi", name: "external-snapshotter-leader-example-csi-io"},
 	}
-	got, err := legacyLeaseRefs("example.csi.io", "csi", enabled, "")
+	cfg := &config.AIOConfiguration{LegacyLeaseElection: true}
+	got, err := legacyLeaseRefs("example.csi.io", "csi", enabled, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +57,8 @@ func TestLegacyLeaseRefs(t *testing.T) {
 		t.Fatalf("default legacy Leases = %#v, want %#v", got, want)
 	}
 
-	got, err = legacyLeaseRefs("example.csi.io", "csi", enabled, "attacher=old-namespace/custom-attacher,resizer=another-namespace/custom-resizer")
+	cfg.LegacyLeaseOverrides = "attacher=old-namespace/custom-attacher,resizer=another-namespace/custom-resizer"
+	got, err = legacyLeaseRefs("example.csi.io", "csi", enabled, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,9 +74,22 @@ func TestLegacyLeaseRefs(t *testing.T) {
 		"other=old-namespace/custom",
 		"attacher=old-namespace/shared,resizer=old-namespace/shared",
 	} {
-		if _, err := legacyLeaseRefs("example.csi.io", "csi", enabled, overrides); err == nil {
+		cfg.LegacyLeaseOverrides = overrides
+		if _, err := legacyLeaseRefs("example.csi.io", "csi", enabled, cfg); err == nil {
 			t.Errorf("accepted invalid legacy Lease overrides %q", overrides)
 		}
+	}
+}
+
+func TestLegacyLeaseElectionDisabled(t *testing.T) {
+	cfg := &config.AIOConfiguration{
+		LegacyLeaseElection:  false,
+		LegacyLeaseOverrides: "attacher=other-namespace/custom-attacher",
+	}
+	enabled := map[string]bool{"attacher": true, "provisioner": true}
+	refs, err := legacyLeaseRefs("example.csi.io", "csi", enabled, cfg)
+	if err != nil || len(refs) != 0 {
+		t.Fatalf("disabled legacy election returned Leases %v, error %v", refs, err)
 	}
 }
 
@@ -91,7 +112,7 @@ func migrationTestLease(ref leaseRef, holder, marker string) *coordinationv1.Lea
 		},
 	}
 	if marker != "" {
-		lease.Annotations = map[string]string{migrationStatusAnnotation: marker}
+		lease.Annotations = map[string]string{"aio.csi.k8s.io/migration-status": marker}
 	}
 	return lease
 }
@@ -119,7 +140,7 @@ func TestConsolidatedLeaseIsNotReleasedOnRenewalFailure(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		clientleaderelection.RunOrDie(context.Background(), consolidatedElectionConfig(lock, opts, nil,
+		clientleaderelection.RunOrDie(context.Background(), leaseElectionConfig(lock, opts,
 			clientleaderelection.LeaderCallbacks{
 				OnStartedLeading: func(ctx context.Context) {
 					close(started)
@@ -152,7 +173,7 @@ func TestReleaseConsolidatedLease(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := releaseConsolidatedLease(lock, time.Second); err != nil {
+			if err := releaseLease(lock, time.Second); err != nil {
 				t.Fatal(err)
 			}
 			lease, err := client.CoordinationV1().Leases(ref.namespace).Get(context.Background(), ref.name, metav1.GetOptions{})
@@ -163,268 +184,128 @@ func TestReleaseConsolidatedLease(t *testing.T) {
 			if holder == "leader" {
 				want = ""
 			}
-			if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != want || lease.Annotations[migrationStatusAnnotation] != "completed" {
+			if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != want || lease.Annotations["aio.csi.k8s.io/migration-status"] != "completed" {
 				t.Fatalf("unexpected released Lease: %#v", lease)
 			}
 		})
 	}
 }
 
-func TestMigrationSkipsLegacyLeasesWithCompletedMarker(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "external-attacher-leader-example"}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", "completed"), migrationTestLease(legacy, "legacy", ""))
-	if err := migrateLegacyLeases(context.Background(), client, consolidated, []leaseRef{legacy}, "aio", migrationTestOptions()); err != nil {
-		t.Fatal(err)
-	}
-	for _, action := range client.Actions() {
-		if action.GetVerb() != "get" || action.GetResource().Resource != "leases" || action.GetNamespace() != consolidated.namespace {
-			t.Fatalf("completed marker caused unexpected API action: %s", action)
+// Regression for https://github.com/kubernetes-csi/kubernetes-csi/issues/10.
+func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReleaseLeaderElectionOnExit, true)
+	aio := leaseRef{"csi", "aio"}
+	old := leaseRef{"csi", "attacher"}
+	client := fake.NewClientset(migrationTestLease(aio, "", "completed"), migrationTestLease(old, "individual", ""))
+	leading := make(chan struct{})
+	drained := make(chan error, 1)
+	result := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	observedOld := make(chan struct{})
+	var once sync.Once
+	client.PrependReactor("get", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.(clienttesting.GetAction).GetName() == old.name {
+			once.Do(func() { close(observedOld) })
 		}
-	}
-	lease, err := client.CoordinationV1().Leases(legacy.namespace).Get(context.Background(), legacy.name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "legacy" {
-		t.Fatalf("migration changed legacy holder with completed marker: %#v", lease.Spec.HolderIdentity)
-	}
-}
-
-func TestMigrationAcquiresAndReleasesLegacyLeasesBeforeReturning(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := []leaseRef{{namespace: "csi", name: "attacher"}, {namespace: "other", name: "resizer"}}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := migrateLegacyLeases(ctx, client, consolidated, legacy, "aio", migrationTestOptions()); err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationResult(t, client, consolidated, legacy, "completed")
-}
-
-func TestMigrationCancelsPartialAcquisitionWithActiveLegacyHolder(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	first := leaseRef{namespace: "csi", name: "attacher"}
-	active := leaseRef{namespace: "csi", name: "provisioner"}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""), migrationTestLease(active, "legacy", ""))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
+		return false, nil, nil
+	})
 	go func() {
-		done <- migrateLegacyLeases(ctx, client, consolidated, []leaseRef{first, active}, "aio", migrationTestOptions())
+		result <- runLeaseElections(ctx, client, []leaseRef{aio, old}, "new", migrationTestOptions(), nil, leading, drained, cancel)
 	}()
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	for {
-		lease, err := client.CoordinationV1().Leases(first.namespace).Get(ctx, first.name, metav1.GetOptions{})
-		if err == nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == "aio" {
-			break
-		}
-		select {
-		case <-deadline.C:
-			t.Fatal("first legacy Lease was not acquired")
-		case <-time.After(10 * time.Millisecond):
-		}
+	awaitElectionEvent(t, "legacy Lease contention", observedOld)
+	select {
+	case <-leading:
+		t.Fatal("workers started while individual was still leader")
+	default:
 	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("partial acquisition error = %v, want context cancellation", err)
-	}
-	assertMigrationResult(t, client, consolidated, []leaseRef{first}, "")
-	lease, err := client.CoordinationV1().Leases(active.namespace).Get(context.Background(), active.name, metav1.GetOptions{})
+
+	leases := client.CoordinationV1().Leases(old.namespace)
+	legacy, err := leases.Get(ctx, old.name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "legacy" {
-		t.Fatalf("active legacy holder changed: %#v", lease.Spec.HolderIdentity)
-	}
-}
-
-func TestMigrationTimesOutBehindActiveLegacyHolder(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "attacher"}
-	active := migrationTestLease(legacy, "legacy", "")
-	duration := int32(1)
-	active.Spec.LeaseDurationSeconds = &duration
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""), active)
-	client.PrependReactor("get", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		if action.(clienttesting.GetAction).GetName() == legacy.name {
-			lease := active.DeepCopy()
-			lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
-			return true, lease, nil
-		}
-		return false, nil, nil
-	})
-	opts := standardflags.SidecarConfiguration{
-		LeaderElectionLeaseDuration: 500 * time.Millisecond,
-		LeaderElectionRenewDeadline: 300 * time.Millisecond,
-		LeaderElectionRetryPeriod:   20 * time.Millisecond,
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", opts)
-	if err == nil || !strings.Contains(err.Error(), "timed out acquiring legacy Lease") {
-		t.Fatalf("active legacy holder error = %v, want acquisition timeout", err)
-	}
-	lease, err := client.CoordinationV1().Leases(legacy.namespace).Get(context.Background(), legacy.name, metav1.GetOptions{})
-	if err != nil {
+	*legacy.Spec.HolderIdentity = ""
+	if _, err := leases.Update(ctx, legacy, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "legacy" {
-		t.Fatalf("active legacy holder changed: %#v", lease.Spec.HolderIdentity)
-	}
-	assertMigrationResult(t, client, consolidated, nil, "")
-}
-
-func TestMigrationWaitsForLongerLegacyLease(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "attacher"}
-	oldLease := migrationTestLease(legacy, "old-holder", "")
-	duration := int32(3)
-	oldLease.Spec.LeaseDurationSeconds = &duration
-	oldLease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().Add(-time.Hour)}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""), oldLease)
-	opts := migrationTestOptions()
-	opts.LeaderElectionLeaseDuration = time.Second
-	opts.LeaderElectionRenewDeadline = 500 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	if err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", opts); err != nil {
-		t.Fatalf("migration did not wait for the legacy Lease: %v", err)
-	}
-	assertMigrationResult(t, client, consolidated, []leaseRef{legacy}, "completed")
-}
-
-func TestMigrationFailsWhenLegacyLeaseReadFails(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "attacher"}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""))
-	readErr := errors.New("legacy Lease read failed")
-	client.PrependReactor("get", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		if action.(clienttesting.GetAction).GetName() == legacy.name {
-			return true, nil, readErr
+	awaitElectionEvent(t, "workers after individual exits", leading)
+	for _, ref := range []leaseRef{aio, old} {
+		lease, err := leases.Get(ctx, ref.name, metav1.GetOptions{})
+		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "new" {
+			t.Fatalf("running workers without Lease %s: %v, %v", ref.name, lease, err)
 		}
-		return false, nil, nil
-	})
-	err := migrateLegacyLeases(context.Background(), client, consolidated, []leaseRef{legacy}, "aio", migrationTestOptions())
-	if !errors.Is(err, readErr) {
-		t.Fatalf("migration error = %v, want %v", err, readErr)
+	}
+	drained <- nil
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []leaseRef{aio, old} {
+		lease, err := leases.Get(ctx, ref.name, metav1.GetOptions{})
+		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "" {
+			t.Fatalf("Lease %s still held after drain: %v, %v", ref.name, lease, err)
+		}
 	}
 }
 
-func TestMigrationReleasesLegacyLeaseWhenMarkerUpdateFails(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "attacher"}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""))
-	markerErr := errors.New("marker update blocked")
+func TestLegacyLeasePermissionErrorExitsElection(t *testing.T) {
+	aio, legacy := leaseRef{"csi", "aio"}, leaseRef{"legacy", "attacher"}
+	for _, verb := range []string{"get", "create", "update"} {
+		t.Run(verb, func(t *testing.T) {
+			var objects []runtime.Object
+			if verb == "update" {
+				objects = append(objects, migrationTestLease(legacy, "", ""))
+			}
+			client := fake.NewClientset(objects...)
+			denied := apierrors.NewForbidden(coordinationv1.Resource("leases"), legacy.name, errors.New("access denied"))
+			client.PrependReactor(verb, "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				return action.GetNamespace() == legacy.namespace, nil, denied
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			workerCtx, stopWorkers := context.WithCancel(ctx)
+			defer stopWorkers()
+			leading := make(chan struct{})
+			err := runLeaseElections(ctx, client, []leaseRef{aio, legacy}, "new", migrationTestOptions(), nil, leading, make(chan error), stopWorkers)
+			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), verb+" Lease legacy/attacher") {
+				t.Fatalf("expected the denied Lease operation, got %v", err)
+			}
+			if workerCtx.Err() != context.Canceled {
+				t.Fatalf("workers were not stopped after permission error: %v", workerCtx.Err())
+			}
+			select {
+			case <-leading:
+				t.Fatal("worker gate opened without acquiring the legacy Lease")
+			default:
+			}
+		})
+	}
+}
+
+func TestLegacyLeaseRenewalFailureStopsWorkers(t *testing.T) {
+	client := fake.NewClientset()
+	var fail atomic.Bool
 	client.PrependReactor("update", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
 		lease := action.(clienttesting.UpdateAction).GetObject().(*coordinationv1.Lease)
-		if lease.Name == consolidated.name && lease.Annotations[migrationStatusAnnotation] == "completed" {
-			return true, nil, markerErr
+		if fail.Load() && lease.Name == "attacher" {
+			return true, nil, errors.New("renewal failed")
 		}
 		return false, nil, nil
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", migrationTestOptions())
-	if !errors.Is(err, markerErr) {
-		t.Fatalf("marker update error = %v, want %v", err, markerErr)
+	workerCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	leading := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- runLeaseElections(ctx, client, []leaseRef{{"csi", "aio"}, {"csi", "attacher"}}, "leader",
+			migrationTestOptions(), nil, leading, make(chan error), stop)
+	}()
+	awaitElectionEvent(t, "workers", leading)
+	fail.Store(true)
+	if err := <-result; err == nil || !strings.Contains(err.Error(), "lost Lease csi/attacher") {
+		t.Fatalf("unexpected election result: %v", err)
 	}
-	assertMigrationResult(t, client, consolidated, []leaseRef{legacy}, "")
-}
-
-func TestMigrationFailsIfLegacyLeaseChangesHolderDuringRelease(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "attacher"}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""))
-	var released atomic.Bool
-	client.PrependReactor("update", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		lease := action.(clienttesting.UpdateAction).GetObject().(*coordinationv1.Lease)
-		if lease.Name == legacy.name && (lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "") {
-			released.Store(true)
-		}
-		return false, nil, nil
-	})
-	client.PrependReactor("get", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		if released.Load() && action.(clienttesting.GetAction).GetName() == legacy.name {
-			lease := migrationTestLease(legacy, "old-sidecar", "")
-			duration := int32(1)
-			lease.Spec.LeaseDurationSeconds = &duration
-			return true, lease, nil
-		}
-		return false, nil, nil
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", migrationTestOptions())
-	if err == nil || !strings.Contains(err.Error(), `has holder "old-sidecar" after release`) {
-		t.Fatalf("migration returned %v after another holder took the legacy Lease", err)
-	}
-	lease, err := client.CoordinationV1().Leases(consolidated.namespace).Get(ctx, consolidated.name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if lease.Annotations[migrationStatusAnnotation] != "completed" || lease.Annotations[migrationReleasePendingAnnotation] != "true" {
-		t.Fatalf("release failure did not retain pending state: %v", lease.Annotations)
-	}
-	shortOpts := migrationTestOptions()
-	shortOpts.LeaderElectionLeaseDuration = 500 * time.Millisecond
-	shortOpts.LeaderElectionRenewDeadline = 300 * time.Millisecond
-	if err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", shortOpts); err == nil || !strings.Contains(err.Error(), "timed out acquiring legacy Lease") {
-		t.Fatalf("retry with an active legacy holder = %v, want acquisition timeout", err)
-	}
-}
-
-func TestMigrationRetriesWhenReleaseFinalizationFails(t *testing.T) {
-	consolidated := leaseRef{namespace: "csi", name: "csi-sidecars-example"}
-	legacy := leaseRef{namespace: "csi", name: "attacher"}
-	client := fake.NewClientset(migrationTestLease(consolidated, "aio", ""))
-	finalizeErr := errors.New("finalization blocked")
-	var failed atomic.Bool
-	client.PrependReactor("update", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		lease := action.(clienttesting.UpdateAction).GetObject().(*coordinationv1.Lease)
-		if lease.Name == consolidated.name && lease.Annotations[migrationStatusAnnotation] == "completed" &&
-			lease.Annotations[migrationReleasePendingAnnotation] == "" && !failed.Swap(true) {
-			return true, nil, finalizeErr
-		}
-		return false, nil, nil
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", migrationTestOptions()); !errors.Is(err, finalizeErr) {
-		t.Fatalf("finalization error = %v, want %v", err, finalizeErr)
-	}
-	lease, err := client.CoordinationV1().Leases(consolidated.namespace).Get(ctx, consolidated.name, metav1.GetOptions{})
-	if err != nil || lease.Annotations[migrationReleasePendingAnnotation] != "true" {
-		t.Fatalf("finalization failure did not retain pending state: %v, %v", lease, err)
-	}
-	if err := migrateLegacyLeases(ctx, client, consolidated, []leaseRef{legacy}, "aio", migrationTestOptions()); err != nil {
-		t.Fatalf("retry failed: %v", err)
-	}
-	assertMigrationResult(t, client, consolidated, []leaseRef{legacy}, "completed")
-}
-
-func assertMigrationResult(t *testing.T, client *fake.Clientset, consolidated leaseRef, legacy []leaseRef, marker string) {
-	t.Helper()
-	lease, err := client.CoordinationV1().Leases(consolidated.namespace).Get(context.Background(), consolidated.name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := lease.Annotations[migrationStatusAnnotation]; got != marker {
-		t.Errorf("migration marker = %q, want %q", got, marker)
-	}
-	if got := lease.Annotations[migrationReleasePendingAnnotation]; got != "" {
-		t.Errorf("unexpected pending release marker %q", got)
-	}
-	for _, ref := range legacy {
-		lease, err := client.CoordinationV1().Leases(ref.namespace).Get(context.Background(), ref.name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if lease.Spec.HolderIdentity != nil && strings.TrimSpace(*lease.Spec.HolderIdentity) != "" {
-			t.Errorf("legacy Lease %s/%s was not released: holder = %q", ref.namespace, ref.name, *lease.Spec.HolderIdentity)
-		}
-	}
+	awaitElectionEvent(t, "worker cancellation", workerCtx.Done())
 }
