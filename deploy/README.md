@@ -116,6 +116,10 @@ these Leases to prevent a surviving standalone standby from resuming the
 same work. Each new AIO leader does this even if an earlier version
 annotated the migration as completed.
 
+Each Lease API request times out after half of `--leader-election-renew-deadline`
+(5 seconds by default). AIO retries transient acquisition errors while waiting
+for the current holder to step down.
+
 The default old Lease names are `external-attacher-leader-<driver>`, `<driver>`,
 `external-resizer-<driver>`, and `external-snapshotter-leader-<driver>` for
 attacher, provisioner, resizer, and snapshotter respectively. The driver name

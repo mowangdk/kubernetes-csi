@@ -19,6 +19,8 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -35,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -98,6 +101,88 @@ func migrationTestOptions() standardflags.SidecarConfiguration {
 		LeaderElectionLeaseDuration: 2 * time.Second,
 		LeaderElectionRenewDeadline: time.Second,
 		LeaderElectionRetryPeriod:   20 * time.Millisecond,
+	}
+}
+
+func TestElectionRequestTimeoutAllowsRetry(t *testing.T) {
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reads.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	opts := migrationTestOptions()
+	cfg := &rest.Config{Host: server.URL}
+	client, err := newElectionClient(cfg, opts.LeaderElectionRenewDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Timeout != 0 {
+		t.Fatal("election timeout leaked into the controller config")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := preflightLeases(ctx, client, []leaseRef{{"csi", "aio"}, {"csi", "attacher"}}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if reads.Load() != 2 {
+		t.Fatalf("expected a new request after the first timed out, got %d reads", reads.Load())
+	}
+}
+
+func TestPreflightRejectsInvalidLeaseMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		ref   leaseRef
+		field string
+	}{
+		{leaseRef{"csi", "Bad_Name"}, "metadata.name"},
+		{leaseRef{"bad.ns", "attacher"}, "metadata.namespace"},
+	} {
+		refs := []leaseRef{{"csi", "aio"}, tc.ref}
+		err := preflightLeases(t.Context(), fake.NewClientset(), refs, migrationTestOptions())
+		if err == nil || !strings.Contains(err.Error(), tc.field) {
+			t.Errorf("expected invalid %s for %v, got %v", tc.field, tc.ref, err)
+		}
+	}
+}
+
+func TestPreflightLeaseReads(t *testing.T) {
+	refs := []leaseRef{{"csi", "aio"}, {"legacy", "attacher"}}
+	denied := apierrors.NewForbidden(coordinationv1.Resource("leases"), "attacher", errors.New("denied"))
+	for _, tc := range []struct {
+		name     string
+		firstErr error
+		wantErr  error
+		reads    int
+	}{
+		{"retry then absent", apierrors.NewServiceUnavailable("unavailable"), nil, 2},
+		{"permission denied", denied, denied, 1},
+		{"shutdown during retry", apierrors.NewTooManyRequests("throttled", 0), context.Canceled, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			client := fake.NewClientset()
+			reads := 0
+			client.PrependReactor("get", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads == 1 {
+					if tc.wantErr == context.Canceled {
+						cancel()
+					}
+					return true, nil, tc.firstErr
+				}
+				return false, nil, nil
+			})
+			err := preflightLeases(ctx, client, refs, migrationTestOptions())
+			if !errors.Is(err, tc.wantErr) || reads != tc.reads {
+				t.Fatalf("got %d reads and %v, want %d reads and %v", reads, err, tc.reads, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -248,30 +333,70 @@ func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
 	}
 }
 
-func TestLegacyLeasePermissionErrorExitsElection(t *testing.T) {
+func TestLeaseElectionErrors(t *testing.T) {
 	aio, legacy := leaseRef{"csi", "aio"}, leaseRef{"legacy", "attacher"}
-	for _, verb := range []string{"get", "create", "update"} {
-		t.Run(verb, func(t *testing.T) {
+	leases := coordinationv1.Resource("leases")
+	denied := apierrors.NewForbidden(leases, legacy.name, errors.New("access denied"))
+	for _, tc := range []struct {
+		verb  string
+		err   error
+		retry bool
+	}{
+		{"get", denied, false},
+		{"create", denied, false},
+		{"update", denied, false},
+		{"get", apierrors.NewUnauthorized("unauthorized"), false},
+		{"get", apierrors.NewBadRequest("bad request"), false},
+		{"create", apierrors.NewInvalid(coordinationv1.SchemeGroupVersion.WithKind("Lease").GroupKind(), legacy.name, nil), false},
+		{"create", apierrors.NewNotFound(coordinationv1.Resource("namespaces"), legacy.namespace), false},
+		{"get", apierrors.NewTooManyRequests("throttled", 0), true},
+		{"get", context.DeadlineExceeded, true},
+		{"create", apierrors.NewServiceUnavailable("unavailable"), true},
+		{"create", apierrors.NewAlreadyExists(leases, legacy.name), true},
+		{"update", apierrors.NewConflict(leases, legacy.name, errors.New("conflict")), true},
+		{"update", apierrors.NewNotFound(leases, legacy.name), true},
+	} {
+		t.Run(tc.verb+"/"+string(apierrors.ReasonForError(tc.err)), func(t *testing.T) {
 			var objects []runtime.Object
-			if verb == "update" {
+			if tc.verb == "update" {
 				objects = append(objects, migrationTestLease(legacy, "", ""))
 			}
 			client := fake.NewClientset(objects...)
-			denied := apierrors.NewForbidden(coordinationv1.Resource("leases"), legacy.name, errors.New("access denied"))
-			client.PrependReactor(verb, "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
-				return action.GetNamespace() == legacy.namespace, nil, denied
+			attempts := 0
+			client.PrependReactor(tc.verb, "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() == legacy.namespace {
+					attempts++
+					if attempts == 1 {
+						return true, nil, tc.err
+					}
+				}
+				return false, nil, nil
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			workerCtx, stopWorkers := context.WithCancel(ctx)
 			defer stopWorkers()
 			leading := make(chan struct{})
-			err := runLeaseElections(ctx, client, []leaseRef{aio, legacy}, "new", migrationTestOptions(), nil, leading, make(chan error), stopWorkers)
-			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), verb+" Lease legacy/attacher") {
-				t.Fatalf("expected the denied Lease operation, got %v", err)
+			drained := make(chan error)
+			go func() {
+				select {
+				case <-leading:
+					close(drained)
+				case <-ctx.Done():
+				}
+			}()
+			err := runLeaseElections(ctx, client, []leaseRef{aio, legacy}, "new", migrationTestOptions(), nil, leading, drained, stopWorkers)
+			if tc.retry {
+				if err != nil || attempts < 2 {
+					t.Fatalf("expected successful acquisition after retry, got %d attempts, error %v", attempts, err)
+				}
+				return
+			}
+			if attempts != 1 || !errors.Is(err, tc.err) || !strings.Contains(err.Error(), tc.verb+" Lease legacy/attacher") {
+				t.Fatalf("expected immediate election failure, got %d attempts, error %v", attempts, err)
 			}
 			if workerCtx.Err() != context.Canceled {
-				t.Fatalf("workers were not stopped after permission error: %v", workerCtx.Err())
+				t.Fatalf("workers were not stopped after election failure: %v", workerCtx.Err())
 			}
 			select {
 			case <-leading:

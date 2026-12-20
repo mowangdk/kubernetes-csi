@@ -34,13 +34,17 @@ import (
 	"github.com/kubernetes-csi/csi-sidecars/cmd/csi-sidecars/config"
 	"github.com/kubernetes-csi/csi-sidecars/pkg/attacher/pkg/features"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/klog/v2"
 )
 
 type leaseRef struct {
@@ -48,15 +52,23 @@ type leaseRef struct {
 	name      string
 }
 
-// client-go retries failed lock operations, including permission errors.
-// Report an explicit denial to AIO so it can exit instead of staying Ready.
+// Let client-go retry contention and transient failures, but stop AIO on
+// permanent errors instead of staying Ready without starting workers.
 type electionLeaseLock struct {
 	resourcelock.Interface
 	failElection func(error)
 }
 
-func (l electionLeaseLock) checkAccess(verb string, err error) error {
-	if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+func isPermanentLeaseError(verb string, err error) bool {
+	// A missing Lease can be created. NotFound on create means the
+	// target itself (for example, the namespace) is missing.
+	return apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) ||
+		apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) ||
+		(verb == "create" && apierrors.IsNotFound(err))
+}
+
+func (l electionLeaseLock) checkElectionError(verb string, err error) error {
+	if err != nil && isPermanentLeaseError(verb, err) {
 		l.failElection(fmt.Errorf("%s Lease %s: %w", verb, l.Describe(), err))
 	}
 	return err
@@ -64,35 +76,80 @@ func (l electionLeaseLock) checkAccess(verb string, err error) error {
 
 func (l electionLeaseLock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
 	record, raw, err := l.Interface.Get(ctx)
-	return record, raw, l.checkAccess("get", err)
+	return record, raw, l.checkElectionError("get", err)
 }
 
 func (l electionLeaseLock) Create(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
-	return l.checkAccess("create", l.Interface.Create(ctx, record))
+	return l.checkElectionError("create", l.Interface.Create(ctx, record))
 }
 
 func (l electionLeaseLock) Update(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
-	return l.checkAccess("update", l.Interface.Update(ctx, record))
+	return l.checkElectionError("update", l.Interface.Update(ctx, record))
+}
+
+// Validate the election configuration and check legacy Lease reads before
+// reporting readiness. An absent Lease is created during election.
+func preflightLeases(ctx context.Context, client kubernetes.Interface, refs []leaseRef, opts standardflags.SidecarConfiguration) error {
+	for i, ref := range refs {
+		meta := metav1.ObjectMeta{Name: ref.name, Namespace: ref.namespace}
+		if i == 0 {
+			meta.Labels = opts.LeaderElectionLabels
+		} else if ref == refs[0] {
+			return fmt.Errorf("legacy Lease %s/%s equals the consolidated Lease", ref.namespace, ref.name)
+		}
+		if errs := validation.ValidateObjectMeta(&meta, true, validation.NameIsDNSSubdomain, field.NewPath("metadata")); len(errs) > 0 {
+			return fmt.Errorf("invalid Lease %s/%s: %w", ref.namespace, ref.name, errs.ToAggregate())
+		}
+	}
+	for _, ref := range refs[1:] {
+		err := wait.PollUntilContextCancel(ctx, opts.LeaderElectionRetryPeriod, true, func(ctx context.Context) (bool, error) {
+			_, err := client.CoordinationV1().Leases(ref.namespace).Get(ctx, ref.name, metav1.GetOptions{})
+			if err == nil || apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			if isPermanentLeaseError("get", err) {
+				return false, err
+			}
+			klog.ErrorS(err, "Retrying legacy Lease read", "namespace", ref.namespace, "name", ref.name)
+			return false, nil
+		})
+		if err != nil {
+			return fmt.Errorf("read legacy Lease %s/%s: %w", ref.namespace, ref.name, err)
+		}
+	}
+	return nil
+}
+
+// Bound individual requests without imposing a deadline on the handoff or on
+// the controllers' long-running watches.
+func newElectionClient(config *rest.Config, renewDeadline time.Duration) (*kubernetes.Clientset, error) {
+	cfg := *config
+	if timeout := renewDeadline / 2; cfg.Timeout == 0 || cfg.Timeout > timeout {
+		cfg.Timeout = timeout
+	}
+	return kubernetes.NewForConfig(&cfg)
 }
 
 // All replicas initialize their controllers. Only the elected replica opens the
 // worker gate, after acquiring all required Leases.
 func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enabled map[string]bool, run func(context.Context) error) error {
 	opts := standardflags.Configuration
-	client, err := kubernetes.NewForConfig(kubeConfig)
+	client, err := newElectionClient(kubeConfig, opts.LeaderElectionRenewDeadline)
 	if err != nil {
 		return fmt.Errorf("create leader election client: %w", err)
 	}
 
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, 30*time.Second)
-	defer cancelLookup()
+	startupCtx, cancelStartup := context.WithCancel(ctx)
+	defer cancelStartup()
 	go func() {
 		select {
 		case <-processShutdown:
-			cancelLookup()
-		case <-lookupCtx.Done():
+			cancelStartup()
+		case <-startupCtx.Done():
 		}
 	}()
+	lookupCtx, cancelLookup := context.WithTimeout(startupCtx, 30*time.Second)
+	defer cancelLookup()
 	conn, err := connection.ConnectWithoutMetrics(lookupCtx, opts.CSIAddress)
 	if err != nil {
 		if shutdownRequested() {
@@ -121,19 +178,14 @@ func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enab
 	if err != nil {
 		return err
 	}
-	for _, ref := range legacy {
-		if ref == consolidated {
-			return fmt.Errorf("legacy Lease %s/%s equals the consolidated Lease", ref.namespace, ref.name)
+	refs := append([]leaseRef{consolidated}, legacy...)
+	if err := preflightLeases(startupCtx, client, refs, opts); err != nil {
+		if shutdownRequested() {
+			return nil
 		}
-		// Surface a failed Lease read before reporting
-		// readiness. The normal election loop retries API errors indefinitely.
-		if _, err := client.CoordinationV1().Leases(ref.namespace).Get(lookupCtx, ref.name, metav1.GetOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			if shutdownRequested() {
-				return nil
-			}
-			return fmt.Errorf("read legacy Lease %s/%s: %w", ref.namespace, ref.name, err)
-		}
+		return err
 	}
+	cancelStartup()
 
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -151,7 +203,7 @@ func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enab
 	if ready, err := gate.waitForInitialization(len(enabled), done, health); !ready {
 		return err
 	}
-	return runLeaseElections(ctx, client, append([]leaseRef{consolidated}, legacy...), identity, opts, health, gate.leading, done, stopControllers)
+	return runLeaseElections(ctx, client, refs, identity, opts, health, gate.leading, done, stopControllers)
 }
 
 // The first Lease elects the AIO leader. That replica alone contends for the
