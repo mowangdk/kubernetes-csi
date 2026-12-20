@@ -30,17 +30,14 @@ import (
 
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
 	"github.com/kubernetes-csi/csi-sidecars/cmd/csi-sidecars/config"
-	"github.com/kubernetes-csi/csi-sidecars/pkg/attacher/pkg/features"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 )
 
 func TestLegacyLeaseRefs(t *testing.T) {
@@ -276,11 +273,38 @@ func TestReleaseConsolidatedLease(t *testing.T) {
 	}
 }
 
+func TestStandbyDoesNotContendForLegacyLeases(t *testing.T) {
+	refs := []leaseRef{{"csi", "aio"}, {"legacy", "attacher"}, {"legacy", "resizer"}}
+	client := fake.NewClientset(migrationTestLease(refs[0], "other-aio", ""))
+	drained := make(chan error)
+	var reads int
+	client.PrependReactor("get", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "csi" {
+			reads++
+			if reads == 2 {
+				close(drained)
+			}
+		}
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := runLeaseElections(ctx, client, refs, "new", migrationTestOptions(), nil, make(chan struct{}), drained, cancel); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range client.Actions() {
+		if action.GetNamespace() == "legacy" {
+			t.Fatalf("standby attempted %s on a legacy Lease", action.GetVerb())
+		}
+	}
+}
+
 // Regression for https://github.com/kubernetes-csi/kubernetes-csi/issues/10.
-func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReleaseLeaderElectionOnExit, true)
+func TestRollingHandoffAcquiresLegacyLeasesInParallel(t *testing.T) {
 	aio := leaseRef{"csi", "aio"}
 	old := leaseRef{"csi", "attacher"}
+	free := leaseRef{"csi", "resizer"}
+	refs := []leaseRef{aio, old, free}
 	client := fake.NewClientset(migrationTestLease(aio, "", "completed"), migrationTestLease(old, "individual", ""))
 	leading := make(chan struct{})
 	drained := make(chan error, 1)
@@ -288,6 +312,7 @@ func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	observedOld := make(chan struct{})
+	createdFree := make(chan struct{})
 	var once sync.Once
 	client.PrependReactor("get", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
 		if action.(clienttesting.GetAction).GetName() == old.name {
@@ -295,17 +320,28 @@ func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
 		}
 		return false, nil, nil
 	})
+	client.PrependReactor("create", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.(clienttesting.CreateAction).GetObject().(*coordinationv1.Lease).Name == free.name {
+			close(createdFree)
+		}
+		return false, nil, nil
+	})
 	go func() {
-		result <- runLeaseElections(ctx, client, []leaseRef{aio, old}, "new", migrationTestOptions(), nil, leading, drained, cancel)
+		result <- runLeaseElections(ctx, client, refs, "new", migrationTestOptions(), nil, leading, drained, cancel)
 	}()
 	awaitElectionEvent(t, "legacy Lease contention", observedOld)
+	awaitElectionEvent(t, "resizer acquisition while attacher is held", createdFree)
+	leases := client.CoordinationV1().Leases(old.namespace)
+	resizer, err := leases.Get(ctx, free.name, metav1.GetOptions{})
+	if err != nil || resizer.Spec.HolderIdentity == nil || *resizer.Spec.HolderIdentity != "new" {
+		t.Fatalf("resizer was not acquired while attacher was held: %v, %v", resizer, err)
+	}
 	select {
 	case <-leading:
 		t.Fatal("workers started while individual was still leader")
 	default:
 	}
 
-	leases := client.CoordinationV1().Leases(old.namespace)
 	legacy, err := leases.Get(ctx, old.name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +351,7 @@ func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitElectionEvent(t, "workers after individual exits", leading)
-	for _, ref := range []leaseRef{aio, old} {
+	for _, ref := range refs {
 		lease, err := leases.Get(ctx, ref.name, metav1.GetOptions{})
 		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "new" {
 			t.Fatalf("running workers without Lease %s: %v, %v", ref.name, lease, err)
@@ -325,10 +361,108 @@ func TestRollingHandoffWaitsForIndividualAndKeepsItsLease(t *testing.T) {
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []leaseRef{aio, old} {
+	for _, ref := range refs {
 		lease, err := leases.Get(ctx, ref.name, metav1.GetOptions{})
 		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "" {
 			t.Fatalf("Lease %s still held after drain: %v, %v", ref.name, lease, err)
+		}
+	}
+}
+
+func TestShutdownDuringPartialAcquisition(t *testing.T) {
+	refs := []leaseRef{{"csi", "aio"}, {"legacy", "attacher"}, {"legacy", "resizer"}}
+	client := fake.NewClientset(migrationTestLease(refs[2], "standalone", ""))
+	drained := make(chan error)
+	leading := make(chan struct{})
+	client.PrependReactor("create", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.(clienttesting.CreateAction).GetObject().(*coordinationv1.Lease).Name == "attacher" {
+			close(drained)
+		}
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := runLeaseElections(ctx, client, refs, "new", migrationTestOptions(), nil, leading, drained, cancel); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-leading:
+		t.Fatal("started workers without the resizer Lease")
+	default:
+	}
+	for i, want := range []string{"", "", "standalone"} {
+		ref := refs[i]
+		lease, err := client.CoordinationV1().Leases(ref.namespace).Get(ctx, ref.name, metav1.GetOptions{})
+		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != want {
+			t.Fatalf("expected holder %q for %s after shutdown, got %v, %v", want, ref.name, lease, err)
+		}
+	}
+}
+
+func TestShutdownReleasesLeaseAfterLostCreateResponse(t *testing.T) {
+	ref := leaseRef{"csi", "aio"}
+	client := fake.NewClientset()
+	drained := make(chan error)
+	client.PrependReactor("create", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		// The API server committed the write, but the elector never saw success.
+		obj := action.(clienttesting.CreateAction).GetObject()
+		if err := client.Tracker().Create(action.GetResource(), obj, action.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		close(drained)
+		return true, nil, context.DeadlineExceeded
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	leading := make(chan struct{})
+	if err := runLeaseElections(ctx, client, []leaseRef{ref}, "new", migrationTestOptions(), nil, leading, drained, cancel); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-leading:
+		t.Fatal("started workers without confirming acquisition")
+	default:
+	}
+	lease, err := client.CoordinationV1().Leases(ref.namespace).Get(ctx, ref.name, metav1.GetOptions{})
+	if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "" {
+		t.Fatalf("Lease still held after lost response: %v, %v", lease, err)
+	}
+}
+
+func TestReleaseFailureDoesNotRetryOrSkipOtherLeases(t *testing.T) {
+	refs := []leaseRef{{"csi", "aio"}, {"csi", "attacher"}, {"csi", "provisioner"}, {"csi", "resizer"}, {"csi", "snapshotter"}}
+	client := fake.NewClientset()
+	failure := apierrors.NewServiceUnavailable("release failed")
+	var attempts atomic.Int32
+	client.PrependReactor("update", "leases", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		lease := action.(clienttesting.UpdateAction).GetObject().(*coordinationv1.Lease)
+		if lease.Name == "resizer" && *lease.Spec.HolderIdentity == "" {
+			attempts.Add(1)
+			return true, nil, failure
+		}
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	leading := make(chan struct{})
+	drained := make(chan error)
+	result := make(chan error, 1)
+	go func() {
+		result <- runLeaseElections(ctx, client, refs, "new", migrationTestOptions(), nil, leading, drained, cancel)
+	}()
+	awaitElectionEvent(t, "all Leases acquired", leading)
+	close(drained)
+	if err := <-result; !errors.Is(err, failure) || !strings.Contains(err.Error(), "csi/resizer") || attempts.Load() != 1 {
+		t.Fatalf("expected a single failed release, got %d attempts and %v", attempts.Load(), err)
+	}
+	for _, ref := range refs {
+		want := ""
+		if ref.name == "resizer" {
+			want = "new"
+		}
+		lease, err := client.CoordinationV1().Leases(ref.namespace).Get(ctx, ref.name, metav1.GetOptions{})
+		if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != want {
+			t.Fatalf("expected holder %q for %s after shutdown, got %v, %v", want, ref.name, lease, err)
 		}
 	}
 }

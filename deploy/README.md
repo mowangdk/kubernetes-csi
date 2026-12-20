@@ -110,15 +110,20 @@ driver, give each group a different `--leader-election-namespace` and grant its
 ServiceAccount Lease access there. If the legacy Leases live in another
 namespace, set `--legacy-lease-overrides` as described below.
 
-By default (`--legacy-lease-election=true`), the AIO leader acquires each
-selected standalone Lease before starting any workers. It keeps renewing
-these Leases to prevent a surviving standalone standby from resuming the
-same work. Each new AIO leader does this even if an earlier version
-annotated the migration as completed.
+By default (`--legacy-lease-election=true`), after winning the AIO Lease,
+the leader contends for all selected standalone Leases in parallel. It starts
+workers only after acquiring all of them and keeps renewing them to prevent
+a surviving standalone standby from resuming the same work. Each new AIO
+leader does this even if an earlier version annotated the migration as completed.
 
 Each Lease API request times out after half of `--leader-election-renew-deadline`
 (5 seconds by default). AIO retries transient acquisition errors while waiting
 for the current holder to step down.
+
+On SIGTERM, AIO drains its workers, stops renewing Leases, and makes one
+release attempt for each Lease it still holds. If a release fails, AIO reports
+the error and exits. The remaining Lease expires normally. Set
+`--feature-gates=ReleaseLeaderElectionOnExit=false` to rely on expiry alone.
 
 The default old Lease names are `external-attacher-leader-<driver>`, `<driver>`,
 `external-resizer-<driver>`, and `external-snapshotter-leader-<driver>` for

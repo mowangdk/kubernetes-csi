@@ -36,6 +36,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -46,6 +47,11 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
 )
+
+func init() {
+	// All AIO controllers must drain their workers before handing off Leases.
+	runtime.Must(utilfeature.DefaultMutableFeatureGate.OverrideDefault(features.ReleaseLeaderElectionOnExit, true))
+}
 
 type leaseRef struct {
 	namespace string
@@ -215,11 +221,7 @@ func runLeaseElections(ctx context.Context, client kubernetes.Interface, refs []
 		stopControllers()
 	}
 	var elections sync.WaitGroup
-	type election struct {
-		lock    resourcelock.Interface
-		elector *clientleaderelection.LeaderElector
-	}
-	var started []election
+	var started []resourcelock.Interface
 	defer func() {
 		stop(nil)
 		elections.Wait()
@@ -228,51 +230,67 @@ func runLeaseElections(ctx context.Context, client kubernetes.Interface, refs []
 	// Once controllersDone fires, no new workers can start. Stop renewal
 	// before explicitly releasing, so a late renewal cannot retake a Lease.
 	finish := func(err error) error {
-		err = errors.Join(err, context.Cause(electionCtx))
+		if cause := context.Cause(electionCtx); cause != nil {
+			return errors.Join(err, cause)
+		}
 		stop(nil)
 		elections.Wait()
-		if utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit) {
-			for i := len(started) - 1; i >= 0; i-- {
-				if started[i].elector.IsLeader() {
-					err = errors.Join(err, releaseLease(started[i].lock, opts.LeaderElectionRenewDeadline))
-				}
-			}
+		if !utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit) {
+			return err
 		}
-		return err
+
+		// A write may have committed even if its response was lost. Check
+		// ownership on the server and attempt each release once in parallel.
+		var releases sync.WaitGroup
+		errs := make([]error, len(started))
+		for i, lock := range started {
+			releases.Go(func() {
+				errs[i] = releaseLease(lock, opts.LeaderElectionRenewDeadline)
+			})
+		}
+		releases.Wait()
+		return errors.Join(err, errors.Join(errs...))
 	}
-	for i, ref := range refs {
-		var labels map[string]string
-		if i == 0 {
-			labels = opts.LeaderElectionLabels
+
+	// Win the AIO Lease first, then start all legacy elections in parallel.
+	for i, batch := range [][]leaseRef{refs[:1], refs[1:]} {
+		// Each elector reports once, even if shutdown stops the waiter early.
+		acquired := make(chan struct{}, len(batch))
+		for _, ref := range batch {
+			var labels map[string]string
+			if i == 0 {
+				labels = opts.LeaderElectionLabels
+			}
+			lock, err := newLeaseLock(client, ref, identity, labels)
+			if err != nil {
+				return err
+			}
+			cfg := leaseElectionConfig(electionLeaseLock{Interface: lock, failElection: failElection}, opts, clientleaderelection.LeaderCallbacks{
+				OnStartedLeading: func(context.Context) { acquired <- struct{}{} },
+				OnStoppedLeading: func() {
+					if electionCtx.Err() == nil {
+						failElection(fmt.Errorf("lost Lease %s/%s", ref.namespace, ref.name))
+					}
+				},
+			})
+			elector, err := clientleaderelection.NewLeaderElector(cfg)
+			if err != nil {
+				return err
+			}
+			if i == 0 && health != nil {
+				health.SetLeaderElection(elector)
+			}
+			started = append(started, lock)
+			elections.Go(func() { elector.Run(electionCtx) })
 		}
-		lock, err := newLeaseLock(client, ref, identity, labels)
-		if err != nil {
-			return err
-		}
-		acquired := make(chan struct{})
-		cfg := leaseElectionConfig(electionLeaseLock{Interface: lock, failElection: failElection}, opts, clientleaderelection.LeaderCallbacks{
-			OnStartedLeading: func(context.Context) { close(acquired) },
-			OnStoppedLeading: func() {
-				if electionCtx.Err() == nil {
-					failElection(fmt.Errorf("lost Lease %s/%s", ref.namespace, ref.name))
-				}
-			},
-		})
-		elector, err := clientleaderelection.NewLeaderElector(cfg)
-		if err != nil {
-			return err
-		}
-		if i == 0 && health != nil {
-			health.SetLeaderElection(elector)
-		}
-		started = append(started, election{lock, elector})
-		elections.Go(func() { elector.Run(electionCtx) })
-		select {
-		case <-acquired:
-		case <-electionCtx.Done():
-			return context.Cause(electionCtx)
-		case err := <-controllersDone:
-			return finish(err)
+		for range batch {
+			select {
+			case <-acquired:
+			case <-electionCtx.Done():
+				return context.Cause(electionCtx)
+			case err := <-controllersDone:
+				return finish(err)
+			}
 		}
 	}
 	if err := context.Cause(electionCtx); err != nil {
@@ -303,8 +321,11 @@ func releaseLease(lock resourcelock.Interface, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	record, _, err := lock.Get(ctx)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("read Lease for release: %w", err)
+		return fmt.Errorf("read Lease %s for release: %w", lock.Describe(), err)
 	}
 	if record.HolderIdentity != lock.Identity() {
 		return nil
@@ -314,7 +335,7 @@ func releaseLease(lock resourcelock.Interface, timeout time.Duration) error {
 	record.LeaseDurationSeconds = 1
 	record.RenewTime = metav1.Now()
 	if err := lock.Update(ctx, *record); err != nil {
-		return fmt.Errorf("release Lease: %w", err)
+		return fmt.Errorf("release Lease %s: %w", lock.Describe(), err)
 	}
 	return nil
 }
